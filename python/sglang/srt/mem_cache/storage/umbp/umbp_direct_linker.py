@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 from collections import defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import Any, Callable
@@ -149,6 +150,9 @@ class UMBPDirectLinker(UnifiedCacheLinker):
         self.page_size = params.page_size
         # Group layers to amortize per-object RPC overhead; 8 is the measured default.
         self.layer_group = max(1, int(os.getenv("UMBP_LAYER_GROUP", "8")))
+        # Reads in flight per load batch. 1 reads a batch's RPCs one after
+        # another; more overlaps them across layer groups (_run_layer_wise_batch).
+        self.load_workers = max(1, int(os.getenv("UMBP_LOAD_WORKERS", "1")))
         # Coalesce queued offload tasks up to this many pages; offload_nodes
         # queues one task per node, so they arrive a page or two at a time.
         self._offload_coalesce_pages = max(
@@ -362,6 +366,14 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             target=self._offload_thread_func,
             daemon=True,
             name=f"umbp-offload-tp{tp_rank}",
+        )
+        self._read_pool = (
+            ThreadPoolExecutor(
+                max_workers=self.load_workers,
+                thread_name_prefix=f"umbp-read-tp{tp_rank}",
+            )
+            if self.load_workers > 1
+            else None
         )
         self._closed = False
         self._load_thread.start()
@@ -763,6 +775,7 @@ class UMBPDirectLinker(UnifiedCacheLinker):
     def _run_layer_wise_batch(
         self, counter_index: int, plans: list[_PoolRangePlan], ready: TransferReady
     ) -> None:
+        pending: list[list[Future]] = []
         try:
             ready.synchronize()
             by_layer: dict[int, list[_PoolRangePlan]] = defaultdict(list)
@@ -770,43 +783,96 @@ class UMBPDirectLinker(UnifiedCacheLinker):
                 for logical_layer in self.pool_layers[plan.name]:
                     by_layer[logical_layer].append(plan)
 
-            for group in self._layer_groups():
-                for plan in self._plans_covering(by_layer, group):
-                    meta = self._layer_group_ranges(plan, group)
-                    if meta is None:
-                        continue
-                    ptrs, sizes, offsets = meta
-                    step = self._entries_per_call(sizes)
-                    for start in range(0, len(plan.keys), step):
-                        end = start + step
-                        chunk_keys = plan.keys[start:end]
-                        results = list(
-                            self.storage.client.batch_get_ranges_into_ptr(
-                                chunk_keys,
-                                ptrs[start:end],
-                                sizes[start:end],
-                                offsets[start:end],
-                            )
-                        )
-                        if len(results) != len(chunk_keys) or not all(results):
-                            where = (
-                                f"layer={group[0]}"
-                                if len(group) == 1
-                                else f"layers={group[0]}..{group[-1]}"
-                            )
-                            raise RuntimeError(
-                                f"UMBP get failed for pool={plan.name}, {where}: "
-                                f"success={sum(bool(value) for value in results)}/"
-                                f"{len(chunk_keys)}."
-                            )
-                # Only now is every layer in the group readable, so they are
-                # released together. A group wider than 1 trades overlap
-                # granularity for fewer times each object is named on the wire.
-                for logical_layer in group:
-                    self.layer_done_counter.complete(counter_index, logical_layer)
+            groups = self._layer_groups()
+            if self._read_pool is None:
+                for group in groups:
+                    for read in self._group_reads(by_layer, group):
+                        self._read_chunk(group, *read)
+                    self._complete_group(counter_index, group)
+                return
+            # Every RPC of every group goes into one FIFO pool from this thread,
+            # group by group, and groups are still released in order. The TP
+            # ranks of a rank-replicated pool then start the same reads in the
+            # same order, so a rank that falls behind finds the others' read of
+            # the same bytes still in flight and shares it. Per-group threads
+            # would interleave the RPCs differently on each rank, and a rank
+            # that arrives after the shared read is gone reads it again.
+            for group in groups:
+                pending.append(
+                    [
+                        self._read_pool.submit(self._read_chunk, group, *read)
+                        for read in self._group_reads(by_layer, group)
+                    ]
+                )
+            for group, futures in zip(groups, pending):
+                for future in futures:
+                    future.result()
+                self._complete_group(counter_index, group)
         except BaseException as error:
+            # Reads still running write device memory: wait them out before
+            # the batch is reported finished.
+            for futures in pending:
+                for future in futures:
+                    future.cancel()
+            for futures in pending:
+                for future in futures:
+                    if not future.cancelled():
+                        try:
+                            future.result()
+                        except BaseException:
+                            pass
             self.layer_done_counter.fail(counter_index, error)
             logger.exception("UMBP layer-wise load batch failed")
+
+    def _group_reads(
+        self, by_layer: dict[int, list[_PoolRangePlan]], group: list[int]
+    ) -> list[tuple]:
+        """One group's RPCs, each (plan, ptrs, sizes, offsets, start, end)."""
+        reads = []
+        for plan in self._plans_covering(by_layer, group):
+            meta = self._layer_group_ranges(plan, group)
+            if meta is None:
+                continue
+            ptrs, sizes, offsets = meta
+            step = self._entries_per_call(sizes)
+            for start in range(0, len(plan.keys), step):
+                reads.append((plan, ptrs, sizes, offsets, start, start + step))
+        return reads
+
+    def _read_chunk(
+        self,
+        group: list[int],
+        plan: _PoolRangePlan,
+        ptrs: list[list[int]],
+        sizes: list[list[int]],
+        offsets: list[list[int]],
+        start: int,
+        end: int,
+    ) -> None:
+        chunk_keys = plan.keys[start:end]
+        results = list(
+            self.storage.client.batch_get_ranges_into_ptr(
+                chunk_keys, ptrs[start:end], sizes[start:end], offsets[start:end]
+            )
+        )
+        if len(results) != len(chunk_keys) or not all(results):
+            where = (
+                f"layer={group[0]}"
+                if len(group) == 1
+                else f"layers={group[0]}..{group[-1]}"
+            )
+            raise RuntimeError(
+                f"UMBP get failed for pool={plan.name}, {where}: "
+                f"success={sum(bool(value) for value in results)}/"
+                f"{len(chunk_keys)}."
+            )
+
+    def _complete_group(self, counter_index: int, group: list[int]) -> None:
+        # Only now is every layer in the group readable, so they are released
+        # together. A group wider than 1 trades overlap granularity for fewer
+        # times each object is named on the wire.
+        for logical_layer in group:
+            self.layer_done_counter.complete(counter_index, logical_layer)
 
     def _layer_groups(self) -> list[list[int]]:
         return [
@@ -977,6 +1043,8 @@ class UMBPDirectLinker(UnifiedCacheLinker):
             if thread.is_alive():
                 queue.put(None)
                 thread.join()
+        if self._read_pool is not None:
+            self._read_pool.shutdown(wait=True)
         if self._standalone_process_mode and self._registered:
             # StandaloneProcess deregistration is client-wide; one call tears
             # down every registered region. Keep the GPU tensors alive until
